@@ -1,0 +1,326 @@
+//+------------------------------------------------------------------+
+//|                                            SignalBridge_v2.0.mq5 |
+//|  Module 1: H1 Supertrend flip alerts -> Telegram (v1 feature)    |
+//|  Module 2: M15 SCALP SIGNALS -> BuyStop/SellStop style           |
+//|            Entry/TP/SL ($ based), hit tracking, monthly W/L      |
+//|  Chart panel shows live signal status + stats                    |
+//|  READ-ONLY: koi trade nahi karta, sirf alerts + tracking         |
+//+------------------------------------------------------------------+
+#property copyright "Ankush / SignalBridge"
+#property version   "2.00"
+#property strict
+
+//=== INPUTS =========================================================
+input group "--- Symbols ---"
+input string  Inp_Symbols        = "XAUUSDm,EURUSDm,GBPUSDm,USDJPYm,AUDUSDm,USDCADm"; // Symbols (comma separated)
+
+input group "--- Module 1: H1 Trend Alerts ---"
+input bool    Inp_H1_Enable      = true;        // H1 flip alerts on/off
+input ENUM_TIMEFRAMES Inp_TF     = PERIOD_H1;   // Trend timeframe
+input int     Inp_ATR_Period     = 10;          // Supertrend ATR period
+input double  Inp_ATR_Mult       = 3.0;         // Supertrend multiplier
+
+input group "--- Module 2: Scalp Signals (M15) ---"
+input bool    Inp_SC_Enable      = true;        // Scalp signals on/off
+input ENUM_TIMEFRAMES Inp_SC_TF  = PERIOD_M15;  // Scalp timeframe
+input double  Inp_SC_Mult        = 3.0;         // Scalp Supertrend multiplier (2.5 = zyada signals)
+input double  Inp_TP_USD         = 2.0;         // TP $ (per 0.01 lot)
+input double  Inp_SL_USD         = 5.0;         // SL $ (per 0.01 lot)
+input double  Inp_Buf_USD        = 0.5;         // Stop-entry buffer $ (per 0.01 lot)
+input int     Inp_MaxSigDay      = 3;           // Max signals per pair per day
+input int     Inp_ExpiryBars     = 6;           // Pending expiry (scalp bars)
+
+input group "--- Telegram ---"
+input string  Inp_TG_Token       = "";          // Bot token
+input string  Inp_TG_ChatID     = "";           // Chat ID
+input bool    Inp_TG_StartupMsg  = true;        // Startup test message
+input bool    Inp_AccountSummary = true;        // Periodic account summary
+input int     Inp_SummaryHours   = 4;           // Summary every X hours
+
+input group "--- Engine ---"
+input int     Inp_TimerSec       = 5;           // Check interval seconds
+
+//=== STATE ==========================================================
+string   g_syms[];
+int      g_h1Dir[];            // H1 last direction
+int      g_scDir[];            // Scalp last direction
+
+// signal state per symbol: 0=none 1=pending 2=active
+int      g_sigState[];
+int      g_sigDir[];
+double   g_sigEntry[], g_sigTP[], g_sigSL[];
+datetime g_sigTime[];
+int      g_dayCount[];
+int      g_dayStamp[];
+
+datetime g_lastSummary = 0;
+int      g_lastReportMonth = 0;
+
+//=== HELPERS ========================================================
+void SplitSymbols()
+{
+   string s = Inp_Symbols;
+   StringReplace(s, " ", "");
+   int cnt = StringSplit(s, ',', g_syms);
+   ArrayResize(g_h1Dir,cnt);  ArrayResize(g_scDir,cnt);
+   ArrayResize(g_sigState,cnt); ArrayResize(g_sigDir,cnt);
+   ArrayResize(g_sigEntry,cnt); ArrayResize(g_sigTP,cnt); ArrayResize(g_sigSL,cnt);
+   ArrayResize(g_sigTime,cnt);  ArrayResize(g_dayCount,cnt); ArrayResize(g_dayStamp,cnt);
+   for(int i=0;i<cnt;i++)
+   { g_h1Dir[i]=0; g_scDir[i]=0; g_sigState[i]=0; g_dayCount[i]=0; g_dayStamp[i]=0; }
+}
+
+int TodayStamp(){ MqlDateTime t; TimeToStruct(TimeCurrent(),t); return t.year*10000+t.mon*100+t.day; }
+int MonthStamp(){ MqlDateTime t; TimeToStruct(TimeCurrent(),t); return t.year*100+t.mon; }
+string MonthKey(int m){ return IntegerToString(m); }
+
+//--- $ (per 0.01 lot) -> price distance --------------------------------
+double UsdToDist(const string sym, double usd)
+{
+   double px = SymbolInfoDouble(sym, SYMBOL_BID);
+   if(StringFind(sym,"XAU")>=0) return usd;              // 0.01 lot gold = 1 oz -> $1 = 1.00
+   if(StringFind(sym,"USD")==0) return usd*px/1000.0;    // USD base (USDJPY etc.)
+   return usd/1000.0;                                    // XXX/USD -> $1 = 10 pips
+}
+
+//--- Supertrend on CLOSED bars (Wilder ATR) -----------------------------
+bool CalcST(const string sym, ENUM_TIMEFRAMES tf, double mult, int &dir, double &line, double &lastClose)
+{
+   MqlRates r[];
+   ArraySetAsSeries(r,false);
+   int n = CopyRates(sym, tf, 0, 320, r);
+   if(n < Inp_ATR_Period+10) return false;
+   n = n-1;  // closed bars only
+
+   double tr[],atr[],up[],dn[]; int dirA[];
+   ArrayResize(tr,n);ArrayResize(atr,n);ArrayResize(up,n);ArrayResize(dn,n);ArrayResize(dirA,n);
+   for(int i=1;i<n;i++)
+   {
+      double hl=r[i].high-r[i].low;
+      double hc=MathAbs(r[i].high-r[i-1].close);
+      double lc=MathAbs(r[i].low -r[i-1].close);
+      tr[i]=MathMax(hl,MathMax(hc,lc));
+   }
+   double s=0; for(int i=1;i<=Inp_ATR_Period;i++) s+=tr[i];
+   atr[Inp_ATR_Period]=s/Inp_ATR_Period;
+   for(int i=Inp_ATR_Period+1;i<n;i++)
+      atr[i]=(atr[i-1]*(Inp_ATR_Period-1)+tr[i])/Inp_ATR_Period;
+
+   for(int i=Inp_ATR_Period;i<n;i++)
+   {
+      double mid=(r[i].high+r[i].low)/2.0;
+      double bu=mid+mult*atr[i], bl=mid-mult*atr[i];
+      if(i>Inp_ATR_Period)
+      {
+         up[i]=(bu<up[i-1]||r[i-1].close>up[i-1])?bu:up[i-1];
+         dn[i]=(bl>dn[i-1]||r[i-1].close<dn[i-1])?bl:dn[i-1];
+         if(r[i].close>up[i-1]) dirA[i]=1;
+         else if(r[i].close<dn[i-1]) dirA[i]=-1;
+         else dirA[i]=dirA[i-1];
+      }
+      else { up[i]=bu; dn[i]=bl; dirA[i]=1; }
+   }
+   int last=n-1;
+   dir=dirA[last];
+   line=(dir==1)?dn[last]:up[last];
+   lastClose=r[last].close;
+   return true;
+}
+
+//--- HTTP / Telegram -----------------------------------------------------
+string JsonEscape(string t)
+{ StringReplace(t,"\\","\\\\"); StringReplace(t,"\"","\\\""); StringReplace(t,"\n","\\n"); return t; }
+
+bool SendTelegram(string text)
+{
+   if(Inp_TG_Token=="" || Inp_TG_ChatID=="") return false;
+   string url="https://api.telegram.org/bot"+Inp_TG_Token+"/sendMessage";
+   string body="{\"chat_id\":\""+Inp_TG_ChatID+"\",\"text\":\""+JsonEscape(text)+"\"}";
+   char data[],result[]; string rh;
+   int len=StringToCharArray(body,data,0,WHOLE_ARRAY,CP_UTF8)-1;
+   if(len<0) len=0;
+   ArrayResize(data,len);
+   ResetLastError();
+   int code=WebRequest("POST",url,"Content-Type: application/json\r\n",8000,data,result,rh);
+   if(code==-1){ Print("WebRequest err ",GetLastError()," - URL allowlist check karo"); return false; }
+   return (code>=200 && code<=299);
+}
+
+//--- Monthly stats (GlobalVariables - restart survive) -------------------
+void AddWin(){ string k="SB_W_"+MonthKey(MonthStamp()); GlobalVariableSet(k, GlobalVariableCheck(k)?GlobalVariableGet(k)+1:1); }
+void AddLoss(){ string k="SB_L_"+MonthKey(MonthStamp()); GlobalVariableSet(k, GlobalVariableCheck(k)?GlobalVariableGet(k)+1:1); }
+int Wins(int m){ string k="SB_W_"+MonthKey(m); return GlobalVariableCheck(k)?(int)GlobalVariableGet(k):0; }
+int Losses(int m){ string k="SB_L_"+MonthKey(m); return GlobalVariableCheck(k)?(int)GlobalVariableGet(k):0; }
+string StatsLine()
+{
+   int w=Wins(MonthStamp()), l=Losses(MonthStamp());
+   int tot=w+l;
+   double pct=(tot>0)?100.0*w/tot:0;
+   return "Month: "+IntegerToString(w)+"W/"+IntegerToString(l)+"L ("+DoubleToString(pct,0)+"%)";
+}
+
+string AccountText()
+{
+   return StringFormat("💼 Bal %.2f | Eq %.2f | Pos %d\n%s",
+      AccountInfoDouble(ACCOUNT_BALANCE), AccountInfoDouble(ACCOUNT_EQUITY),
+      PositionsTotal(), StatsLine());
+}
+
+//=== SIGNAL ENGINE ==================================================
+void NewScalpSignal(int i, int dir)
+{
+   string sym=g_syms[i];
+   int dg=(int)SymbolInfoInteger(sym,SYMBOL_DIGITS);
+   double bid=SymbolInfoDouble(sym,SYMBOL_BID);
+   double buf=UsdToDist(sym,Inp_Buf_USD);
+   double tpD=UsdToDist(sym,Inp_TP_USD);
+   double slD=UsdToDist(sym,Inp_SL_USD);
+
+   double entry=(dir==1)? bid+buf : bid-buf;      // stop-entry style
+   double tp   =(dir==1)? entry+tpD : entry-tpD;
+   double sl   =(dir==1)? entry-slD : entry+slD;
+
+   g_sigState[i]=1; g_sigDir[i]=dir;
+   g_sigEntry[i]=entry; g_sigTP[i]=tp; g_sigSL[i]=sl;
+   g_sigTime[i]=TimeCurrent();
+   g_dayCount[i]++;
+
+   string typ=(dir==1)?"🟢 BUY STOP":"🔴 SELL STOP";
+   SendTelegram(typ+" "+sym+
+      "\nEntry: "+DoubleToString(entry,dg)+
+      "\nTP: "+DoubleToString(tp,dg)+" ($"+DoubleToString(Inp_TP_USD,1)+")"+
+      "\nSL: "+DoubleToString(sl,dg)+" ($"+DoubleToString(Inp_SL_USD,1)+")"+
+      "\nM15 flip · #"+IntegerToString(g_dayCount[i])+"/day");
+}
+
+void CheckSignal(int i)
+{
+   if(g_sigState[i]==0) return;
+   string sym=g_syms[i];
+   double bid=SymbolInfoDouble(sym,SYMBOL_BID);
+   double ask=SymbolInfoDouble(sym,SYMBOL_ASK);
+   int dg=(int)SymbolInfoInteger(sym,SYMBOL_DIGITS);
+
+   //--- pending: trigger ya expiry
+   if(g_sigState[i]==1)
+   {
+      int expSec=Inp_ExpiryBars*PeriodSeconds(Inp_SC_TF);
+      if(TimeCurrent()-g_sigTime[i] > expSec)
+      {
+         g_sigState[i]=0;
+         SendTelegram("⏸ "+sym+" signal expired (no trigger)");
+         return;
+      }
+      bool trig=(g_sigDir[i]==1)? (ask>=g_sigEntry[i]) : (bid<=g_sigEntry[i]);
+      if(trig)
+      {
+         g_sigState[i]=2;
+         SendTelegram("▶️ "+sym+" TRIGGERED @ "+DoubleToString(g_sigEntry[i],dg));
+      }
+      return;
+   }
+   //--- active: TP/SL hit
+   if(g_sigState[i]==2)
+   {
+      bool tpHit=(g_sigDir[i]==1)? (bid>=g_sigTP[i]) : (ask<=g_sigTP[i]);
+      bool slHit=(g_sigDir[i]==1)? (bid<=g_sigSL[i]) : (ask>=g_sigSL[i]);
+      if(tpHit)
+      {
+         AddWin(); g_sigState[i]=0;
+         SendTelegram("✅ "+sym+" TP HIT +$"+DoubleToString(Inp_TP_USD,1)+"\n"+StatsLine());
+      }
+      else if(slHit)
+      {
+         AddLoss(); g_sigState[i]=0;
+         SendTelegram("❌ "+sym+" SL HIT -$"+DoubleToString(Inp_SL_USD,1)+"\n"+StatsLine());
+      }
+   }
+}
+
+//=== CHART PANEL ====================================================
+void UpdatePanel()
+{
+   string p="═══ SIGNALBRIDGE v2.0 ═══\n";
+   p+=StatsLine()+"\n";
+   p+="───────────────────────\n";
+   for(int i=0;i<ArraySize(g_syms);i++)
+   {
+      string st;
+      if(g_sigState[i]==1) st=(g_sigDir[i]==1?"PENDING BUY @":"PENDING SELL @")+DoubleToString(g_sigEntry[i],(int)SymbolInfoInteger(g_syms[i],SYMBOL_DIGITS));
+      else if(g_sigState[i]==2) st=(g_sigDir[i]==1?"ACTIVE BUY":"ACTIVE SELL");
+      else st=(g_scDir[i]==1?"trend up":(g_scDir[i]==-1?"trend down":"..."));
+      p+=g_syms[i]+" · "+st+" · day "+IntegerToString(g_dayCount[i])+"/"+IntegerToString(Inp_MaxSigDay)+"\n";
+   }
+   Comment(p);
+}
+
+//=== LIFECYCLE ======================================================
+int OnInit()
+{
+   SplitSymbols();
+   for(int i=0;i<ArraySize(g_syms);i++)
+   {
+      int d; double l,c;
+      if(Inp_H1_Enable && CalcST(g_syms[i],Inp_TF,Inp_ATR_Mult,d,l,c)) g_h1Dir[i]=d;
+      if(Inp_SC_Enable && CalcST(g_syms[i],Inp_SC_TF,Inp_SC_Mult,d,l,c)) g_scDir[i]=d;
+      g_dayStamp[i]=TodayStamp();
+   }
+   g_lastReportMonth=MonthStamp();
+   EventSetTimer(MathMax(3,Inp_TimerSec));
+   if(Inp_TG_StartupMsg)
+      SendTelegram("✅ SignalBridge v2.0 online\n"+IntegerToString(ArraySize(g_syms))+" symbols\nH1 alerts: "+(Inp_H1_Enable?"ON":"OFF")+" | M15 scalp: "+(Inp_SC_Enable?"ON":"OFF")+"\nTP $"+DoubleToString(Inp_TP_USD,1)+" / SL $"+DoubleToString(Inp_SL_USD,1)+"\n"+AccountText());
+   return INIT_SUCCEEDED;
+}
+void OnDeinit(const int reason){ EventKillTimer(); Comment(""); }
+
+void OnTimer()
+{
+   //--- daily counter reset
+   int today=TodayStamp();
+   for(int i=0;i<ArraySize(g_syms);i++)
+      if(g_dayStamp[i]!=today){ g_dayStamp[i]=today; g_dayCount[i]=0; }
+
+   //--- monthly report on rollover
+   int mNow=MonthStamp();
+   if(mNow!=g_lastReportMonth)
+   {
+      int pm=g_lastReportMonth;
+      int w=Wins(pm), l=Losses(pm); int tot=w+l;
+      double pct=(tot>0)?100.0*w/tot:0;
+      SendTelegram("📊 MONTHLY REPORT ("+MonthKey(pm)+")\nSignals: "+IntegerToString(tot)+"\nSuccess: "+IntegerToString(w)+" | Fail: "+IntegerToString(l)+"\nWin rate: "+DoubleToString(pct,1)+"%");
+      g_lastReportMonth=mNow;
+   }
+
+   for(int i=0;i<ArraySize(g_syms);i++)
+   {
+      int d; double line,cl;
+      //--- Module 1: H1 flips
+      if(Inp_H1_Enable && CalcST(g_syms[i],Inp_TF,Inp_ATR_Mult,d,line,cl))
+      {
+         if(g_h1Dir[i]!=0 && d!=g_h1Dir[i])
+         {
+            int dg=(int)SymbolInfoInteger(g_syms[i],SYMBOL_DIGITS);
+            SendTelegram("🔔 "+g_syms[i]+" H1 trend flip → "+(d==1?"BUY ▲":"SELL ▼")+
+               "\nPrice: "+DoubleToString(SymbolInfoDouble(g_syms[i],SYMBOL_BID),dg));
+         }
+         g_h1Dir[i]=d;
+      }
+      //--- Module 2: M15 scalp
+      if(Inp_SC_Enable)
+      {
+         if(CalcST(g_syms[i],Inp_SC_TF,Inp_SC_Mult,d,line,cl))
+         {
+            if(g_scDir[i]!=0 && d!=g_scDir[i] && g_sigState[i]==0 && g_dayCount[i]<Inp_MaxSigDay)
+               NewScalpSignal(i,d);
+            g_scDir[i]=d;
+         }
+         CheckSignal(i);
+      }
+   }
+   //--- summary
+   if(Inp_AccountSummary && Inp_SummaryHours>0 && TimeCurrent()-g_lastSummary>=Inp_SummaryHours*3600)
+   { g_lastSummary=TimeCurrent(); SendTelegram(AccountText()); }
+
+   UpdatePanel();
+}
+//+------------------------------------------------------------------+
